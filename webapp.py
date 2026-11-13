@@ -215,16 +215,22 @@ def norm(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
-def dedupe(items, exclude=()):
+def link_key(s: str) -> str:
+    """Comparison key for link text: case and spacing only. Unlike norm(), 'The X' and 'X' differ,
+    because the linker matches the words literally."""
+    return re.sub(r"\s+", " ", str(s).strip().lower())
+
+
+def dedupe(items, exclude=(), key=norm):
     if isinstance(exclude, str):
         exclude = [exclude]
-    seen = {norm(e) for e in exclude}
+    seen = {key(e) for e in exclude}
     out = []
     for item in items:
         item = str(item).strip()
-        key = norm(item)
-        if item and key and key not in seen:
-            seen.add(key)
+        k = key(item)
+        if item and k and k not in seen:
+            seen.add(k)
             out.append(item)
     return out
 
@@ -246,7 +252,7 @@ def auto_aliases(name: str, entity_type: str) -> list:
         stripped = re.sub(r"^(the|a|an)\s+", "", name, flags=re.I)
         if stripped != name:
             out.append(stripped)
-    return dedupe(out, exclude=name)
+    return dedupe(out, exclude=name, key=link_key)
 
 
 # --------------------------------------------------------------------------
@@ -1847,7 +1853,7 @@ def _save(data: dict):
             updated += 1
 
     link_targets = [
-        (e["filename"], dedupe([e["name"]] + e["explicit"] + e["auto"]))
+        (e["filename"], dedupe([e["name"]] + e["explicit"] + e["auto"], key=link_key))
         for e in ents.values()
     ]
     linked_text = link_first_occurrences(raw_notes, link_targets)

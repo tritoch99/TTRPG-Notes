@@ -39,6 +39,15 @@ Everything runs on your machine; nothing is sent to an online service.
 No Obsidian plugins are required. The optional dashboard (Settings → "Create dashboard note") uses the
 [Dataview](https://github.com/blacksmithgu/obsidian-dataview) plugin.
 
+## Tests
+
+The tests use only the standard library and run against a temporary vault, so they never touch
+your real notes or settings. Ollama isn't needed; the model's output is mocked.
+
+```bash
+python3 -m unittest discover -s tests
+```
+
 ## Vault layout
 
 Folder names are configurable; the defaults are:
