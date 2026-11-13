@@ -208,6 +208,71 @@ class TestLeadingArticle(VaultTestCase):
         self.assertEqual(webapp.get_aliases(fm), [])
 
 
+class TestSummariesRelationshipsQuestions(VaultTestCase):
+    def setUp(self):
+        super().setUp()
+        self.status, self.body = self.save(**session_1_payload(
+            summaries=[{"name": "Larkin", "summary": "Hired us;\nlooked unwell, blamed malaria."},
+                       {"name": "Hotel Mari", "summary": "Where our rooms are booked."},
+                       {"name": "Nobody", "summary": "Dropped."}],
+            relationships=[{"npc": "Luis Mendoza", "other": "Augustus Larkin",
+                            "description": "Luis Mendoza is Augustus Larkin's batman."},
+                           {"npc": "Luis Mendoza", "other": "Luis Mendoza", "description": "self"}],
+            open_questions=["Why won't the locals go near Luis?", " ", "why won't the locals go near Luis?"],
+        ))
+        self.assertEqual(self.status, 200, self.body)
+
+    def test_summary_is_written_beside_the_session(self):
+        note = self.read(self.note_path("npc", "Augustus Larkin"))
+        self.assertIn("## Log History\n- [[Log 01 - The Meeting at Bar Cordano]]: "
+                      "Hired us; looked unwell, blamed malaria.\n", note)
+        self.assertIn("- [[Log 01 - The Meeting at Bar Cordano]]: Where our rooms are booked.",
+                      self.read(self.note_path("location", "Hotel Mari")))
+
+    def test_entities_without_summary_keep_plain_history_line(self):
+        note = self.read(self.note_path("npc", "Jackson Elias"))
+        self.assertIn("## Log History\n- [[Log 01 - The Meeting at Bar Cordano]]\n", note)
+
+    def test_relationship_is_written_to_both_notes_above_log_history(self):
+        luis = self.read(self.note_path("npc", "Luis Mendoza"))
+        larkin = self.read(self.note_path("npc", "Augustus Larkin"))
+        self.assertIn("## Relationships\n- [[Augustus Larkin]]: Luis Mendoza is Augustus Larkin's batman.\n\n"
+                      "## Log History", luis)
+        self.assertIn("## Relationships\n- [[Luis Mendoza]]: Luis Mendoza is Augustus Larkin's batman.\n", larkin)
+        self.assertNotIn("self", luis)
+
+    def test_open_questions_become_checkboxes_in_the_log(self):
+        log = self.read(self.log_path("Log 01 - The Meeting at Bar Cordano"))
+        self.assertIn("\n## Open Questions\n- [ ] Why won't the locals go near Luis?\n\n## Tracked Entities", log)
+        self.assertEqual(log.count("- [ ]"), 1)
+
+    def test_resaving_with_edited_summary_replaces_it(self):
+        status, body = self.save(**session_1_payload(
+            overwrite=True,
+            summaries=[{"name": "Augustus Larkin", "summary": "Hired us."}],
+            relationships=[{"npc": "Augustus Larkin", "other": "Luis Mendoza",
+                            "description": "Luis Mendoza is Augustus Larkin's batman."}],
+        ))
+        self.assertEqual(status, 200, body)
+        note = self.read(self.note_path("npc", "Augustus Larkin"))
+        self.assertIn("- [[Log 01 - The Meeting at Bar Cordano]]: Hired us.\n", note)
+        self.assertNotIn("malaria", note)
+        self.assertEqual(note.count("- [[Log 01 - The Meeting at Bar Cordano]]"), 1)
+        self.assertEqual(note.count("- [[Luis Mendoza]]: "), 1)
+
+    def test_later_session_appends_new_summary(self):
+        self.save(log_title="Log 02 - Airport", raw_notes="We met Larkin at the airport.",
+                  pcs=[], npcs=["Augustus Larkin"], locations=[], clues=[], npc_locations=[],
+                  clue_sources=[], aliases=[],
+                  summaries=[{"name": "Augustus Larkin", "summary": "Met us at the airport; seemed anxious."}])
+        note = self.read(self.note_path("npc", "Augustus Larkin"))
+        self.assertIn("- [[Log 01 - The Meeting at Bar Cordano]]: Hired us; looked unwell, blamed malaria.\n"
+                      "- [[Log 02 - Airport]]: Met us at the airport; seemed anxious.\n", note)
+
+    def test_dashboard_lists_open_questions(self):
+        self.assertIn('TASK\nFROM "01 Logs"\nWHERE !completed', webapp.dashboard_content())
+
+
 class TestSaveSafety(VaultTestCase):
     def test_existing_log_needs_overwrite_and_is_backed_up(self):
         self.save(**session_1_payload())
@@ -322,6 +387,33 @@ class TestAnalyze(VaultTestCase):
         _, body = self.analyze(self.extracted(clues=["Silver Amulet"]), clues="silver amulet, Corbitt Diary")
         self.assertEqual(body["clues"], ["Corbitt Diary", "silver amulet"])
         self.assertEqual(body["ingame_date"], "1921-03-18")
+
+    def test_summaries_relationships_and_questions_are_cleaned(self):
+        _, body = self.analyze(self.extracted(
+            npcs=["Augustus Larkin", "Luis Mendoza", "Jessie Hughes", "Jackson Elias", "Barton"],
+            locations=["Hotel Mari"],
+            aliases=[{"name": "Jackson Elias", "alias": "Jessie Hughes"}],
+            summaries=[{"name": "Larkin", "summary": "Looked\nunwell."},
+                       {"name": "Jessie Hughes", "summary": "Showed us in."},
+                       {"name": "Barton", "summary": "A PC, not an NPC."},
+                       {"name": "Hotel Mari", "summary": "Rooms booked."},
+                       {"name": "Augustus Larkin", "summary": "Duplicate."}],
+            relationships=[{"npc": "Luis", "other": "Larkin", "description": "Batman."},
+                           {"npc": "Augustus Larkin", "other": "Luis Mendoza", "description": "Same pair."},
+                           {"npc": "Larkin", "other": "Barton", "description": "Involves a PC."},
+                           {"npc": "Larkin", "other": "Larkin", "description": "Self."}],
+            open_questions=["Why won't the locals go near Luis?", "why won't the locals go near Luis?"]
+                           + [f"Q{i}?" for i in range(10)],
+        ))
+        self.assertEqual(body["summaries"], [
+            {"name": "Augustus Larkin", "summary": "Looked unwell."},
+            {"name": "Jackson Elias", "summary": "Showed us in."},
+            {"name": "Hotel Mari", "summary": "Rooms booked."},
+        ])
+        self.assertEqual(body["relationships"],
+                         [{"npc": "Luis Mendoza", "other": "Augustus Larkin", "description": "Batman."}])
+        self.assertEqual(len(body["open_questions"]), 8)
+        self.assertEqual(body["open_questions"][:2], ["Why won't the locals go near Luis?", "Q0?"])
 
     def test_model_failure_becomes_a_warning_not_an_error(self):
         with mock.patch.object(webapp, "model_installed", return_value=False):

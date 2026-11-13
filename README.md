@@ -7,6 +7,15 @@ proposes the NPCs, locations and clues it found. You review and correct them, an
 writes a session log plus one note per entity into your vault, with `[[wikilinks]]` between them.
 It was built for Call of Cthulhu but works for any campaign.
 
+Along with the names, the model drafts three things you can edit on the review screen before
+anything is saved:
+
+- **What happened:** one line per NPC and location, written beside that session in the note's
+  Log History, so each note builds up a timeline (`- [[Log 03 - …]]: Met us at the airport; seemed anxious.`).
+- **Relationships between NPCs:** written to a Relationships section on both NPCs' notes.
+- **Open questions:** saved as checkboxes in the session log. Tick them off in Obsidian once answered;
+  the dashboard lists the ones still open.
+
 Everything runs on your machine; nothing is sent to an online service.
 
 ## Setup

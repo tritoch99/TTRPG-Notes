@@ -70,6 +70,17 @@ class TestLLMParsing(unittest.TestCase):
         with self.assertRaises(ValueError):
             webapp.parse_llm_json("no json here")
 
+    def test_relation_list_and_one_line(self):
+        rows = [{"npc": " Luis ", "other": "Larkin", "description": "Luis is\nLarkin's batman."},
+                {"npc": "Luis", "other": "Larkin"}, {"npc": "Luis", "other": 3}, {"npc": "Luis"}, "x"]
+        self.assertEqual(webapp.relation_list(rows), [
+            {"npc": "Luis", "other": "Larkin", "description": "Luis is Larkin's batman."},
+            {"npc": "Luis", "other": "Larkin", "description": ""},
+        ])
+        self.assertEqual(webapp.relation_list(None), [])
+        self.assertEqual(webapp.one_line("  a\n\n b "), "a b")
+        self.assertEqual(webapp.one_line(None), "")
+
     def test_str_list_and_pair_list_drop_junk(self):
         self.assertEqual(webapp.str_list([" A ", "", 3, None, "B"]), ["A", "B"])
         self.assertEqual(webapp.str_list("A"), [])
@@ -137,6 +148,34 @@ class TestSections(unittest.TestCase):
         note = "# X\n\n## Notes\n### Sub\nline\n## Next\n"
         out = webapp.add_to_section(note, "## Notes", "- new")
         self.assertIn("### Sub\nline\n- new\n\n## Next", out)
+
+
+class TestSectionOptions(unittest.TestCase):
+    NOTE = "# X\n\n## Associated Locations\n- [[Bar]]\n\n## Log History\n- [[Log 01 - A]]\n"
+
+    def test_replace_prefix_updates_a_sessions_line(self):
+        out = webapp.add_to_section(self.NOTE, "## Log History", "- [[Log 01 - A]]: Seemed anxious.",
+                                    replace_prefix="- [[Log 01 - A]]")
+        self.assertIn("## Log History\n- [[Log 01 - A]]: Seemed anxious.\n", out)
+        out = webapp.add_to_section(out, "## Log History", "- [[Log 01 - A]]: Seemed calm.",
+                                    replace_prefix="- [[Log 01 - A]]")
+        self.assertIn("## Log History\n- [[Log 01 - A]]: Seemed calm.\n", out)
+        self.assertNotIn("anxious", out)
+
+    def test_replace_prefix_does_not_touch_similar_titles(self):
+        note = "# X\n\n## Log History\n- [[Log 01 - AB]]: other\n"
+        out = webapp.add_to_section(note, "## Log History", "- [[Log 01 - A]]: new",
+                                    replace_prefix="- [[Log 01 - A]]")
+        self.assertIn("- [[Log 01 - AB]]: other\n- [[Log 01 - A]]: new", out)
+
+    def test_before_places_a_new_section_above_another(self):
+        out = webapp.add_to_section(self.NOTE, "## Relationships", "- [[Luis]]: his batman",
+                                    before="## Log History")
+        self.assertIn("- [[Bar]]\n\n## Relationships\n- [[Luis]]: his batman\n\n## Log History", out)
+
+    def test_before_falls_back_to_end_when_header_missing(self):
+        out = webapp.add_to_section("# X\n", "## Relationships", "- r", before="## Log History")
+        self.assertEqual(out, "# X\n\n## Relationships\n- r\n")
 
 
 class TestLinking(unittest.TestCase):

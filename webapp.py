@@ -324,13 +324,21 @@ def update_frontmatter(content: str, aliases=None, scalars=None) -> str:
     return f"---\n{fm}\n---\n{body}"
 
 
-def add_to_section(content: str, header: str, new_line: str) -> str:
-    """Add a bullet at the END of a section (chronological), skipping duplicates within that section."""
+def add_to_section(content: str, header: str, new_line: str, replace_prefix: str = None,
+                   before: str = None) -> str:
+    """Add a bullet at the END of a section (chronological), skipping duplicates within that section.
+    replace_prefix: a line in the section that is exactly this, or this followed by ':', is replaced
+    instead (so re-saving a session updates its entry). before: if the section doesn't exist yet,
+    create it just above this header (when present) instead of at the end of the note."""
     lines = content.split("\n")
     level = len(header) - len(header.lstrip("#"))
     start = next((i for i, l in enumerate(lines) if l.strip() == header), None)
     if start is None:
-        return content.rstrip() + f"\n\n{header}\n{new_line}\n"
+        at = next((i for i, l in enumerate(lines) if l.strip() == before), None) if before else None
+        if at is None:
+            return content.rstrip() + f"\n\n{header}\n{new_line}\n"
+        lines[at:at] = [header, new_line, ""]
+        return "\n".join(lines)
 
     end = len(lines)
     for j in range(start + 1, len(lines)):
@@ -342,6 +350,12 @@ def add_to_section(content: str, header: str, new_line: str) -> str:
     section = lines[start + 1:end]
     if any(l.strip() == new_line.strip() for l in section):
         return content
+    if replace_prefix:
+        for j in range(start + 1, end):
+            stripped = lines[j].strip()
+            if stripped == replace_prefix or stripped.startswith(replace_prefix + ":"):
+                lines[j] = new_line
+                return "\n".join(lines)
 
     keep = [l for l in section if l.strip() != "*None noted yet.*"]
     k = len(keep)
@@ -590,13 +604,32 @@ def pair_list(v, a: str, b: str) -> list:
     return out
 
 
+def one_line(v) -> str:
+    """Collapse whitespace/newlines so model or user text fits on one Markdown bullet."""
+    return re.sub(r"\s+", " ", v).strip() if isinstance(v, str) else ""
+
+
+def relation_list(v) -> list:
+    """[{npc, other, description}]; rows without both names are dropped, description may be empty."""
+    out = []
+    for item in v if isinstance(v, list) else []:
+        if isinstance(item, dict):
+            npc, other = one_line(item.get("npc")), one_line(item.get("other"))
+            if npc and other:
+                out.append({"npc": npc, "other": other, "description": one_line(item.get("description"))})
+    return out
+
+
 JSON_SHAPE = """{
   "npcs": ["Full Name"],
   "locations": ["Place"],
   "clues": ["Item"],
   "npc_locations": [{"npc": "Name", "location": "Place"}],
   "clue_sources": [{"clue": "Item", "source": "Person or place it came from"}],
-  "aliases": [{"name": "Name used first", "also_known_as": "Other name for the same person or place"}]
+  "aliases": [{"name": "Name used first", "also_known_as": "Other name for the same person or place"}],
+  "summaries": [{"name": "NPC or location", "summary": "One short sentence: what they did or what happened there"}],
+  "relationships": [{"npc": "Name", "other": "Another NPC's name", "description": "Short sentence naming both"}],
+  "open_questions": ["Unanswered question the investigators have"]
 }"""
 
 
@@ -630,6 +663,16 @@ Rules:
 - clues: physical items, documents, tomes, artifacts and samples that were found, shown, or discussed. Never people or places.
 - npc_locations: where each NPC was met, seen, or stays. Use names exactly as in your npcs/locations lists.
 - clue_sources: where or from whom a clue came. Use names exactly as in your lists.
+- summaries: for each NPC and location you listed, one short past-tense sentence (under 25 words) on what that
+  NPC did, said, or seemed like this session, or what happened at that place. Include behaviour and mood
+  (e.g. "Met us at the airport and seemed anxious."). Use only what the notes say about that exact NPC or
+  place; never move an event to a different place. Skip any that are only mentioned in passing.
+- relationships: connections between two NPCs that the notes state (employer, servant, family, rival, ally,
+  alias of...). Both must be in your npcs list. The description names both people, e.g.
+  "Luis Mendoza is Augustus Larkin's batman." Never include player characters.
+- open_questions: up to 6 mysteries or unanswered questions raised this session, written as questions
+  (e.g. "Why won't the locals go near Luis?"). Each must be about something specific in the notes, and no two
+  may ask about the same thing. No generic questions such as "What dangers lie ahead?".
 - Only include things actually stated in the notes. Do not invent anything.
 
 Return ONLY valid JSON in exactly this shape:
@@ -660,6 +703,9 @@ def extract_with_ollama(raw_notes: str, explicit_clues: list) -> dict:
                     {"name": r["name"], "alias": r["also_known_as"]}
                     for r in pair_list(data.get("aliases"), "name", "also_known_as")
                 ],
+                "summaries": pair_list(data.get("summaries"), "name", "summary"),
+                "relationships": relation_list(data.get("relationships")),
+                "open_questions": str_list(data.get("open_questions")),
             }
         except ValueError:
             payload["options"]["temperature"] = 0.4  # nudge the retry
@@ -796,7 +842,12 @@ def upsert_entity(writer: VaultWriter, ent: dict, log_title: str) -> str:
             type=ent["type"], log=log_title, name=ent["name"], assoc_header=assoc_header)
         for link in ent["assoc"]:
             content = add_to_section(content, assoc_header, f"- {link}")
-        content = add_to_section(content, "## Log History", session_line)
+        for line in ent.get("relations", []):
+            content = add_to_section(content, "## Relationships", line, before="## Log History")
+        summary = one_line(ent.get("summary"))
+        content = add_to_section(content, "## Log History",
+                                 f"{session_line}: {summary}" if summary else session_line,
+                                 replace_prefix=session_line)
 
     persist = list(ent["explicit"])
     if ent["filename"] != ent["name"]:
@@ -847,7 +898,11 @@ HTML_TEMPLATE = r"""
         .tag-add-input { width: 220px !important; padding: 4px 8px !important; font-size: 12px !important; display: inline-block; }
         .rel-row { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; }
         .rel-row select, .rel-row input { padding: 6px 8px; font-size: 13px; }
+        .rel-row select { flex: 0 1 190px; min-width: 140px; }
+        .rel-row input[type="text"] { flex: 1 1 auto; min-width: 0; }
         .rel-label { color: #8b949e; font-size: 12px; white-space: nowrap; }
+        .sum-name { flex: 0 0 170px; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .sum-kind { color: #8b949e; font-size: 11px; }
         .legend { font-size: 12px; color: #8b949e; margin: 0 0 12px 0; }
         #status { margin-top: 15px; font-weight: bold; padding: 10px; border-radius: 6px; display: none; white-space: pre-wrap; }
         #vault-error { background: #f8514922; border: 1px solid #f85149; color: #f85149; padding: 10px; border-radius: 6px; margin-bottom: 12px; }
@@ -947,6 +1002,26 @@ HTML_TEMPLATE = r"""
             <button class="btn-small" id="add-alias">+ Add an alias</button>
         </div>
 
+        <div class="tag-group">
+            <h4>What Happened This Session</h4>
+            <p class="legend">One line per NPC and location, saved beside this session in that note's Log History. Leave a line blank to skip it.</p>
+            <div id="rel-summaries"></div>
+        </div>
+
+        <div class="tag-group">
+            <h4>Relationships Between NPCs</h4>
+            <p class="legend">Written to the Relationships section of both NPCs' notes.</p>
+            <div id="rel-relationships"></div>
+            <button class="btn-small" id="add-relationship">+ Add a relationship</button>
+        </div>
+
+        <div class="tag-group">
+            <h4>Open Questions</h4>
+            <p class="legend">Saved as checkboxes in this session's log. Tick them in Obsidian once answered; the dashboard lists the open ones.</p>
+            <div id="rel-questions"></div>
+            <button class="btn-small" id="add-question">+ Add a question</button>
+        </div>
+
         <button class="btn-commit" id="commit-btn">Confirm &amp; Commit to Vault</button>
     </div>
 
@@ -1015,7 +1090,8 @@ HTML_TEMPLATE = r"""
         const emptyStaged = () => ({
             npcs: [], locations: [], clues: [],
             existing: { npcs: [], locations: [], clues: [] },
-            npc_locations: [], clue_sources: [], aliases: []
+            npc_locations: [], clue_sources: [], aliases: [],
+            summaries: {}, relationships: [], open_questions: []
         });
         let staged = emptyStaged();
         let busy = false;
@@ -1139,6 +1215,8 @@ HTML_TEMPLATE = r"""
             staged.npc_locations = staged.npc_locations.filter(r => r.npc !== removed && r.location !== removed);
             staged.clue_sources = staged.clue_sources.filter(r => r.clue !== removed && r.source !== removed);
             staged.aliases = staged.aliases.filter(r => r.name !== removed);
+            staged.relationships = staged.relationships.filter(r => r.npc !== removed && r.other !== removed);
+            delete staged.summaries[removed];
             renderReview();
         }
 
@@ -1189,6 +1267,44 @@ HTML_TEMPLATE = r"""
                     delBtn(() => { staged.aliases.splice(i, 1); renderRelations(); })));
             });
             $("add-alias").disabled = !everything.length;
+
+            const sm = $("rel-summaries");
+            sm.replaceChildren();
+            const summarised = staged.npcs.map(n => [n, "NPC"]).concat(staged.locations.map(n => [n, "Location"]));
+            summarised.forEach(([name, kind]) => {
+                const input = el("input", { type: "text", placeholder: "e.g. Met us at the airport and seemed anxious." });
+                input.value = staged.summaries[name] || "";
+                input.addEventListener("input", () => { staged.summaries[name] = input.value; });
+                const label = el("span", { class: "sum-name", title: name, text: name + " " });
+                label.appendChild(el("span", { class: "sum-kind", text: kind }));
+                sm.appendChild(el("div", { class: "rel-row" }, label, input));
+            });
+            if (!summarised.length) sm.appendChild(el("p", { class: "legend", text: "Add an NPC or location above first." }));
+
+            const rl = $("rel-relationships");
+            rl.replaceChildren();
+            staged.relationships.forEach((row, i) => {
+                const input = el("input", { type: "text", placeholder: "e.g. Luis Mendoza is Augustus Larkin's batman." });
+                input.value = row.description || "";
+                input.addEventListener("input", () => { row.description = input.value; });
+                rl.appendChild(el("div", { class: "rel-row" },
+                    makeSelect(staged.npcs, row.npc, v => { row.npc = v; }),
+                    el("span", { class: "rel-label", text: "and" }),
+                    makeSelect(staged.npcs, row.other, v => { row.other = v; }),
+                    input,
+                    delBtn(() => { staged.relationships.splice(i, 1); renderRelations(); })));
+            });
+            $("add-relationship").disabled = staged.npcs.length < 2;
+
+            const qs = $("rel-questions");
+            qs.replaceChildren();
+            staged.open_questions.forEach((q, i) => {
+                const input = el("input", { type: "text", placeholder: "e.g. Why won't the locals go near Luis?" });
+                input.value = q;
+                input.addEventListener("input", () => { staged.open_questions[i] = input.value; });
+                qs.appendChild(el("div", { class: "rel-row" }, input,
+                    delBtn(() => { staged.open_questions.splice(i, 1); renderRelations(); })));
+            });
         }
 
         // ---------- analyze ----------
@@ -1201,7 +1317,7 @@ HTML_TEMPLATE = r"""
             }
             busy = true;
             $("analyze-btn").disabled = true;
-            setStatus("Analyzing with Ollama (extracting NPCs, locations, and clues)...", "success");
+            setStatus("Analyzing with Ollama (people, places, clues, relationships and open questions)...", "success");
 
             try {
                 const res = await fetch("/analyze", {
@@ -1214,6 +1330,8 @@ HTML_TEMPLATE = r"""
 
                 staged = Object.assign(emptyStaged(), data);
                 staged.existing = Object.assign({ npcs: [], locations: [], clues: [] }, data.existing || {});
+                staged.summaries = {};
+                (data.summaries || []).forEach(r => { staged.summaries[r.name] = r.summary; });
                 if (data.ingame_date) $("ingame_date").value = data.ingame_date;
                 renderReview();
                 $("review-panel").style.display = "block";
@@ -1254,7 +1372,12 @@ HTML_TEMPLATE = r"""
                 clues: staged.clues,
                 npc_locations: staged.npc_locations,
                 clue_sources: staged.clue_sources,
-                aliases: staged.aliases.filter(a => a.alias && a.alias.trim())
+                aliases: staged.aliases.filter(a => a.alias && a.alias.trim()),
+                summaries: staged.npcs.concat(staged.locations)
+                    .filter(n => (staged.summaries[n] || "").trim())
+                    .map(n => ({ name: n, summary: staged.summaries[n].trim() })),
+                relationships: staged.relationships.filter(r => r.npc && r.other && r.npc !== r.other),
+                open_questions: staged.open_questions.map(q => q.trim()).filter(q => q)
             };
 
             try {
@@ -1312,6 +1435,16 @@ HTML_TEMPLATE = r"""
         $("add-alias").addEventListener("click", () => {
             staged.aliases.push({ name: staged.npcs.concat(staged.locations, staged.clues)[0], alias: "" });
             renderRelations();
+        });
+        $("add-relationship").addEventListener("click", () => {
+            staged.relationships.push({ npc: staged.npcs[0], other: staged.npcs[1], description: "" });
+            renderRelations();
+        });
+        $("add-question").addEventListener("click", () => {
+            staged.open_questions.push("");
+            renderRelations();
+            const inputs = $("rel-questions").querySelectorAll("input");
+            if (inputs.length) inputs[inputs.length - 1].focus();
         });
         FIELDS.forEach(f => $(f).addEventListener("input", saveDraft));
 
@@ -1596,6 +1729,15 @@ WHERE type = "log"
 SORT file.name ASC
 ```
 
+## Open Questions
+Tick a question's checkbox in its session log once it's answered and it drops off this list.
+```dataview
+TASK
+FROM "{f['logs']}"
+WHERE !completed
+GROUP BY file.link
+```
+
 ## Investigators
 ```dataview
 TABLE WITHOUT ID file.link AS Investigator, player AS Player
@@ -1732,6 +1874,23 @@ def analyze():
         if c and s and pair not in clue_sources:
             clue_sources.append(pair)
 
+    summaries = []
+    for r in extracted.get("summaries", []):
+        name = resolve(r["name"])
+        name = match_staged(name, npcs) or match_staged(name, locations)
+        text = one_line(r["summary"])
+        if name and text and all(x["name"] != name for x in summaries):
+            summaries.append({"name": name, "summary": text})
+
+    relationships, seen_pairs = [], set()
+    for r in extracted.get("relationships", []):
+        a, b = match_staged(resolve(r["npc"]), npcs), match_staged(resolve(r["other"]), npcs)
+        if a and b and a != b and frozenset((a, b)) not in seen_pairs:
+            seen_pairs.add(frozenset((a, b)))
+            relationships.append({"npc": a, "other": b, "description": one_line(r.get("description"))})
+
+    open_questions = dedupe([one_line(q) for q in extracted.get("open_questions", [])])[:8]
+
     return jsonify({
         "npcs": sorted(npcs, key=str.lower),
         "locations": sorted(locations, key=str.lower),
@@ -1740,6 +1899,9 @@ def analyze():
         "npc_locations": npc_locations,
         "clue_sources": clue_sources,
         "aliases": aliases,
+        "summaries": summaries,
+        "relationships": relationships,
+        "open_questions": open_questions,
         "ingame_date": parse_ingame_date(raw_notes),
         "warnings": warnings,
     })
@@ -1802,7 +1964,8 @@ def _save(data: dict):
         else:
             explicit, auto = read_aliases_from_disk(folder, filename), auto_aliases(name, etype)
         ents[key] = {"type": etype, "name": name, "filename": filename, "explicit": list(explicit),
-                     "auto": list(auto), "assoc": [], "source": ""}
+                     "auto": list(auto), "assoc": [], "source": "",
+                     "summary": "", "relations": []}
         return ents[key]
 
     for etype, field in (("pc", "pcs"), ("npc", "npcs"), ("location", "locations"), ("clue", "clues")):
@@ -1834,6 +1997,23 @@ def _save(data: dict):
             src = find_ent(raw_source, "npc", "location")
             clue["source"] = wikilink(src["filename"], src["name"]) if src else raw_source
 
+    for row in data.get("summaries", []):
+        ent = find_ent(str(row.get("name", "")), "npc", "location")
+        if ent:
+            ent["summary"] = one_line(row.get("summary"))
+
+    for row in data.get("relationships", []):
+        a, b = find_ent(str(row.get("npc", "")), "npc"), find_ent(str(row.get("other", "")), "npc")
+        if not a or not b or a is b:
+            continue
+        desc = one_line(row.get("description"))
+        for target, other in ((a, b), (b, a)):
+            line = f"- {wikilink(other['filename'], other['name'])}" + (f": {desc}" if desc else "")
+            if line not in target["relations"]:
+                target["relations"].append(line)
+
+    open_questions = dedupe([one_line(q) for q in data.get("open_questions", []) if isinstance(q, str)])
+
     for row in data.get("aliases", []):
         ent = find_ent(str(row.get("name", "")), "npc", "location", "clue", "pc")
         alias = re.sub(r"\s+", " ", str(row.get("alias", ""))).strip()
@@ -1862,6 +2042,10 @@ def _save(data: dict):
         items = [wikilink(e["filename"], e["name"]) for e in ents.values() if e["type"] == etype]
         return ", ".join(items) or "None"
 
+    questions_block = ""
+    if open_questions:
+        questions_block = "\n## Open Questions\n" + "\n".join(f"- [ ] {q}" for q in open_questions) + "\n"
+
     sanity_block = ""
     if sanity_notes:
         sanity_block = "\n> [!danger] Sanity & Trauma\n> " + sanity_notes.replace("\n", "\n> ") + "\n"
@@ -1883,7 +2067,7 @@ def _save(data: dict):
 {sanity_block}
 ## Summary & Notes
 {linked_text}
-
+{questions_block}
 ## Tracked Entities
 - **Active Investigators:** {links_for("pc")}
 - **NPCs Encountered:** {links_for("npc")}
