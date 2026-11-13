@@ -1,0 +1,17 @@
+{
+  "vault_path": "/path/to/your/ObsidianVault",
+  "folders": {
+    "logs": "01 Logs",
+    "npcs": "02 People/NPCs",
+    "pcs": "02 People/PCs",
+    "locations": "03 Locations",
+    "clues": "04 Clues & Tomes"
+  },
+  "ollama_url": "http://localhost:11434",
+  "model": "qwen2.5:14b",
+  "timeout": 300,
+  "num_ctx": 8192,
+  "roster": {
+    "Investigator Name": "Player Name"
+  }
+}

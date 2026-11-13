@@ -1,0 +1,19 @@
+# Personal settings (vault path, roster) - copy coc_settings.example.json to start
+coc_settings.json
+
+# Campaign vaults and Obsidian/editor state
+COCVault/
+vault/
+.obsidian/
+.copilot/
+.opencode/
+*.base
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Scratch
+note.txt
