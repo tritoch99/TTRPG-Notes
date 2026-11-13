@@ -17,3 +17,6 @@ venv/
 
 # Scratch
 note.txt
+*.docx
+*.doc
+

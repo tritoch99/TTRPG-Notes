@@ -15,6 +15,25 @@ anything is saved:
 - **Relationships between NPCs:** written to a Relationships section on both NPCs' notes.
 - **Open questions:** saved as checkboxes in the session log. Tick them off in Obsidian once answered;
   the dashboard lists the ones still open.
+- **NPC details:** occupation and nationality, saved as note properties.
+
+For NPCs and places the new notes mention, the model is also given what earlier sessions recorded
+(details, relationships and their last few summaries), so it knows who people are. This stays a
+fixed size however long the campaign runs.
+
+### NPC pages
+
+Each NPC note opens with an info box: picture, name, occupation, nationality and first appearance.
+The fields are ordinary Obsidian properties, so you can also fill them in by hand in the Properties
+panel. For the picture, the app uses, in order:
+
+1. the `image` property, if you've set it (`[[file.jpg]]`, a file name, or a URL)
+2. a picture anywhere in the vault named after the NPC or one of their aliases, e.g. `Luis Mendoza.jpg`
+3. the first picture pasted into the note
+
+The info box is rebuilt whenever the app saves that NPC. After adding pictures or editing properties
+in Obsidian, use **Settings → Refresh NPC pages** to update every info box at once. To track another
+field, add it to `NPC_FIELDS` in `webapp.py`.
 
 Everything runs on your machine; nothing is sent to an online service.
 

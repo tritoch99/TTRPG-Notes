@@ -186,6 +186,11 @@ def write_settings_file(s: dict) -> None:
 apply_settings(load_settings())
 
 
+# NPC profile fields: stored as note properties (editable in Obsidian's Properties panel) and shown in
+# the info box at the top of each NPC note. Add a (key, label) pair here to track another field.
+NPC_FIELDS = (("occupation", "Occupation"), ("nationality", "Nationality"))
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+
 HONORIFICS = {
     "mr", "mrs", "ms", "miss", "dr", "doctor", "professor", "prof", "father", "sir",
     "lady", "lord", "captain", "capt", "sergeant", "sgt", "detective", "officer",
@@ -322,6 +327,62 @@ def update_frontmatter(content: str, aliases=None, scalars=None) -> str:
     if not fm.strip():
         return content
     return f"---\n{fm}\n---\n{body}"
+
+
+def get_fm_scalar(fm_text: str, key: str) -> str:
+    """Read a one-line property the way Obsidian writes it: quoted, unquoted, or empty."""
+    m = re.search(rf"^{re.escape(key)}\s*:[ \t]*(.*)$", fm_text or "", re.M)
+    if not m:
+        return ""
+    raw = m.group(1).strip()
+    if raw in ("", "null", "~", '""', "''"):
+        return ""
+    if raw.startswith('"'):
+        try:
+            return str(json.loads(raw)).strip()
+        except ValueError:
+            pass
+    return raw.strip("\"'").strip()
+
+
+def set_fm_scalar(fm_text: str, key: str, value: str) -> str:
+    """Set (or add) a one-line property, replacing any existing value."""
+    line = f"{key}: {json.dumps(value, ensure_ascii=False)}"
+    pattern = re.compile(rf"^{re.escape(key)}\s*:.*$", re.M)
+    if pattern.search(fm_text or ""):
+        return pattern.sub(lambda _: line, fm_text, count=1)
+    return (fm_text + "\n" if fm_text else "") + line
+
+
+def set_fm_scalars(content: str, values: dict) -> str:
+    fm, body = split_frontmatter(content)
+    if fm is None:
+        fm, body = "", content
+    for key, value in values.items():
+        fm = set_fm_scalar(fm, key, value)
+    return f"---\n{fm}\n---\n{body}"
+
+
+def section_lines(content: str, header: str) -> list:
+    """Non-empty lines under a '## Header', up to the next heading of the same or higher level."""
+    lines = content.split("\n")
+    level = len(header) - len(header.lstrip("#"))
+    start = next((i for i, l in enumerate(lines) if l.strip() == header), None)
+    if start is None:
+        return []
+    out = []
+    for l in lines[start + 1:]:
+        m = re.match(r"^(#+)\s", l)
+        if m and len(m.group(1)) <= level:
+            break
+        if l.strip() and not l.strip().startswith("*None noted"):
+            out.append(l.strip())
+    return out
+
+
+def unlink(text: str) -> str:
+    """[[File|Shown]] -> Shown, [[File]] -> File (for compact prompt text)."""
+    return re.sub(r"\[\[([^\]|]+\|)?([^\]]+)\]\]", r"\2", text)
 
 
 def add_to_section(content: str, header: str, new_line: str, replace_prefix: str = None,
@@ -620,6 +681,18 @@ def relation_list(v) -> list:
     return out
 
 
+def detail_list(v) -> list:
+    """[{name, occupation, nationality}] with a name and at least one field."""
+    out = []
+    for item in v if isinstance(v, list) else []:
+        if isinstance(item, dict) and one_line(item.get("name")):
+            row = {"name": one_line(item.get("name"))}
+            row.update({key: one_line(item.get(key))[:80] for key, _ in NPC_FIELDS})
+            if any(row[key] for key, _ in NPC_FIELDS):
+                out.append(row)
+    return out
+
+
 JSON_SHAPE = """{
   "npcs": ["Full Name"],
   "locations": ["Place"],
@@ -629,18 +702,103 @@ JSON_SHAPE = """{
   "aliases": [{"name": "Name used first", "also_known_as": "Other name for the same person or place"}],
   "summaries": [{"name": "NPC or location", "summary": "One short sentence: what they did or what happened there"}],
   "relationships": [{"npc": "Name", "other": "Another NPC's name", "description": "Short sentence naming both"}],
-  "open_questions": ["Unanswered question the investigators have"]
+  "open_questions": ["Unanswered question the investigators have"],
+  "npc_details": [{"name": "NPC", "occupation": "Job or role, or empty", "nationality": "Nationality, or empty"}]
 }"""
+
+
+BACKGROUND_MAX_CHARS = 6000   # ~1500 tokens: keeps the prompt well inside an 8k context
+BACKGROUND_MAX_ENTITIES = 25
+BACKGROUND_SESSIONS = 3       # most recent summaries per NPC/place
+
+
+NAME_STOPWORDS = {"the", "a", "an", "of", "and", "de", "la", "el", "del", "von", "van"} | HONORIFICS
+
+
+def appears_in_notes(name: str, entity_type: str, raw_notes: str) -> bool:
+    """True if any distinctive word of the name (or of the matching vault note's name/aliases) is in
+    the notes. Loose on purpose, so the model's spelling fixes ('Titicaca' for 'Titikaka') survive
+    as long as one word lines up."""
+    names = [name]
+    existing = find_existing(name, entity_type)
+    if existing:
+        names += [existing] + read_aliases_from_disk(ENTITY_FOLDERS[entity_type], existing)
+    words = {w for n in names for w in norm(n).split() if len(w) >= 3 and w not in NAME_STOPWORDS}
+    if not words:
+        return True
+    text = norm(raw_notes)
+    return any(re.search(rf"(?<!\w){re.escape(w)}(?!\w)", text) for w in words)
+
+
+def mentioned_notes(raw_notes: str, entity_type: str) -> list:
+    """Existing notes of this type whose name, saved alias, or short form appears in the notes,
+    ordered by first mention."""
+    folder = ENTITY_FOLDERS[entity_type]
+    hits = []
+    for note in list_notes(folder):
+        saved = read_aliases_from_disk(folder, note)
+        names = dedupe([note] + saved + [a for n in [note] + saved for a in auto_aliases(n, entity_type)],
+                       key=link_key)
+        positions = [m.start() for n in names
+                     for m in [re.search(rf"(?<!\w){re.escape(n)}(?!\w)", raw_notes, re.I)] if m]
+        if positions:
+            hits.append((min(positions), note))
+    return [note for _, note in sorted(hits)]
+
+
+def story_so_far(raw_notes: str) -> tuple:
+    """(background text, mentioned names by type) for NPCs and places this session's notes mention."""
+    entries, mentioned = [], {}
+    for etype, label in (("npc", "NPC"), ("location", "Place")):
+        mentioned[etype] = mentioned_notes(raw_notes, etype)
+        for note in mentioned[etype]:
+            try:
+                with open(os.path.join(ENTITY_FOLDERS[etype], note + ".md"), encoding="utf-8") as f:
+                    content = f.read().replace("\r\n", "\n")
+            except OSError:
+                continue
+            fm, _ = split_frontmatter(content)
+            facts = []
+            aliases = get_aliases(fm or "")
+            if aliases:
+                facts.append("also called " + ", ".join(aliases))
+            if etype == "npc":
+                facts += [f"{key}: {v}" for key, _ in NPC_FIELDS for v in [get_fm_scalar(fm, key)] if v]
+            parts = [f"- {note} ({label}" + (f"; {'; '.join(facts)}" if facts else "") + ")"]
+            rels = [unlink(l.lstrip("- ")) for l in section_lines(content, "## Relationships")]
+            if rels:
+                parts.append("Relationships: " + " / ".join(rels))
+            history = [unlink(l.lstrip("- ")) for l in section_lines(content, "## Log History") if "]]:" in l]
+            if history:
+                parts.append("Earlier: " + " / ".join(history[-BACKGROUND_SESSIONS:]))
+            entries.append(". ".join(p.rstrip(". ") for p in parts) + ".")
+    text = ""
+    for entry in entries[:BACKGROUND_MAX_ENTITIES]:
+        if len(text) + len(entry) > BACKGROUND_MAX_CHARS:
+            break
+        text += entry + "\n"
+    return text.strip(), mentioned
 
 
 def build_prompt(raw_notes: str, explicit_clues: list) -> str:
     pc_lines = "\n".join(
         f"- {pc} (also written as: {', '.join(pc_aliases(pc)) or 'n/a'})" for pc in all_pc_names()
     )
+    background, mentioned = story_so_far(raw_notes)
+
+    def known_names(etype, folder):
+        # Names this session mentions first, so a big campaign never pushes them past the cap.
+        first = mentioned.get(etype, [])
+        return (first + [n for n in list_notes(folder) if n not in first])[:150]
+
     known = (
-        f"NPCs: {list_notes(NPCS_DIR)[:150]}\n"
-        f"Locations: {list_notes(LOCATIONS_DIR)[:150]}\n"
-        f"Clues: {list_notes(CLUES_DIR)[:150]}"
+        f"NPCs: {known_names('npc', NPCS_DIR)}\n"
+        f"Locations: {known_names('location', LOCATIONS_DIR)}\n"
+        f"Clues: {known_names('clue', CLUES_DIR)}"
+    )
+    background_block = (
+        "WHAT WE ALREADY KNOW FROM EARLIER SESSIONS (use this to understand who is who; extract only what\n"
+        f"THIS session's notes say):\n{background}\n\n" if background else ""
     )
     return f"""You are helping a player keep notes for a Call of Cthulhu tabletop RPG campaign.
 The notes were written by one of the players, in first person plural ("we").
@@ -651,7 +809,7 @@ PLAYER CHARACTERS (never list these characters, or the real people playing them,
 ALREADY IN THE CAMPAIGN VAULT (when the notes refer to one of these, reuse the exact spelling below):
 {known}
 
-CLUES THE PLAYER ALREADY FLAGGED: {explicit_clues}
+{background_block}CLUES THE PLAYER ALREADY FLAGGED: {explicit_clues}
 
 SESSION NOTES:
 \"\"\"{raw_notes}\"\"\"
@@ -673,6 +831,9 @@ Rules:
 - open_questions: up to 6 mysteries or unanswered questions raised this session, written as questions
   (e.g. "Why won't the locals go near Luis?"). Each must be about something specific in the notes, and no two
   may ask about the same thing. No generic questions such as "What dangers lie ahead?".
+- npc_details: for each NPC you listed, their occupation or role (e.g. "expedition leader", "batman",
+  "cult investigator and author") and nationality, only if this session's notes state or clearly imply it.
+  Leave a field as an empty string when unknown. Never guess a nationality from a name.
 - Only include things actually stated in the notes. Do not invent anything.
 
 Return ONLY valid JSON in exactly this shape:
@@ -706,6 +867,7 @@ def extract_with_ollama(raw_notes: str, explicit_clues: list) -> dict:
                 "summaries": pair_list(data.get("summaries"), "name", "summary"),
                 "relationships": relation_list(data.get("relationships")),
                 "open_questions": str_list(data.get("open_questions")),
+                "npc_details": detail_list(data.get("npc_details")),
             }
         except ValueError:
             payload["options"]["temperature"] = 0.4  # nudge the retry
@@ -824,7 +986,98 @@ first_recorded: "[[{log}]]"
 """
 
 
-def upsert_entity(writer: VaultWriter, ent: dict, log_title: str) -> str:
+def image_index() -> dict:
+    """norm(file stem) -> file name, for every picture in the vault (dot-folders like .obsidian skipped)."""
+    index = {}
+    for root, dirs, files in os.walk(VAULT_PATH):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for f in sorted(files):
+            stem, ext = os.path.splitext(f)
+            if ext.lower() in IMAGE_EXTS:
+                index.setdefault(norm(stem), f)
+    return index
+
+
+def image_ref(value: str) -> str:
+    """The picture an `image` property points at: '[[a.jpg]]', '![[a.jpg|200]]', 'a.jpg' or a URL."""
+    value = (value or "").strip()
+    m = re.search(r"\[\[([^\]|]+)", value)
+    if m:
+        return m.group(1).strip()
+    return value.lstrip("!").strip()
+
+
+EMBED_RE = re.compile(r"!\[\[([^\]|]+\.(?:png|jpe?g|webp|gif))(?:\|[^\]]*)?\]\]", re.I)
+
+
+def npc_image(fm: str, names: list, images: dict, body: str = "") -> str:
+    """The `image` property if set; else a picture named after the NPC or an alias; else the first
+    picture pasted into the note itself (outside the info box)."""
+    chosen = image_ref(get_fm_scalar(fm, "image"))
+    if chosen:
+        return chosen
+    named = next((images[norm(n)] for n in names if norm(n) in images), "")
+    if named:
+        return named
+    outside_box = "\n".join(l for l in body.split("\n") if not l.startswith(">"))
+    m = EMBED_RE.search(outside_box)
+    return m.group(1).strip() if m else ""
+
+
+def table_cell(text: str) -> str:
+    return text.replace("|", "\\|") if text else "*Unknown*"
+
+
+def build_infobox(name: str, fm: str, image: str) -> list:
+    box = [f"> [!infobox] {name}"]
+    if image.startswith(("http://", "https://")):
+        box.append(f"> ![|250]({image})")
+    elif image:
+        box.append(f"> ![[{image}|250]]")
+    else:
+        box.append(f'> *No picture yet: save one as "{sanitize_filename(name)}.jpg" (or .png) anywhere in the vault.*')
+    box += [">", f"> | **Name** | {table_cell(name)} |", "> | --- | --- |"]
+    for key, label in NPC_FIELDS:
+        box.append(f"> | **{label}** | {table_cell(get_fm_scalar(fm, key))} |")
+    first = get_fm_scalar(fm, "created_from")
+    if first:
+        box.append(f"> | **First seen** | {table_cell(first)} |")
+    return box
+
+
+def refresh_infobox(content: str, name: str, images: dict) -> str:
+    """Rebuild the NPC info box from the note's properties; fill the `image` property from a picture
+    named after the NPC (or one of their aliases) when it is still empty."""
+    fm, body = split_frontmatter(content)
+    fm = fm or ""
+    for key in [k for k, _ in NPC_FIELDS] + ["image"]:  # empty fields to fill in Obsidian's Properties panel
+        if not re.search(rf"^{key}\s*:", fm, re.M):
+            fm = set_fm_scalar(fm, key, "")
+    image = npc_image(fm, [name] + get_aliases(fm), images, body)
+    if image and not get_fm_scalar(fm, "image"):
+        fm = set_fm_scalar(fm, "image", image if image.startswith("http") else f"[[{image}]]")
+
+    lines = body.split("\n")
+    start = next((i for i, l in enumerate(lines) if l.startswith("> [!infobox]")), None)
+    if start is not None:
+        end = start
+        while end < len(lines) and lines[end].startswith(">"):
+            end += 1
+        if end < len(lines) and not lines[end].strip():
+            end += 1
+        del lines[start:end]
+    heading = next((i for i, l in enumerate(lines) if l.startswith("# ")), None)
+    box = build_infobox(name, fm, image)
+    if heading is None:
+        lines[0:0] = box + [""]
+    else:
+        lines[heading + 1:heading + 1] = [""] + box
+        if heading + 1 + len(box) + 1 < len(lines) and lines[heading + 2 + len(box)].strip():
+            lines.insert(heading + 2 + len(box), "")
+    return f"---\n{fm}\n---\n" + "\n".join(lines)
+
+
+def upsert_entity(writer: VaultWriter, ent: dict, log_title: str, images: dict = None) -> str:
     folder = ENTITY_FOLDERS[ent["type"]]
     path = os.path.join(folder, ent["filename"] + ".md")
     session_line = f"- [[{log_title}]]"
@@ -853,7 +1106,15 @@ def upsert_entity(writer: VaultWriter, ent: dict, log_title: str) -> str:
     if ent["filename"] != ent["name"]:
         persist.append(ent["name"])
     scalars = {"player": ROSTER[ent["name"]]} if ent["type"] == "pc" and ent["name"] in ROSTER else {}
+    if ent["type"] == "npc":
+        scalars.update({key: "" for key, _ in NPC_FIELDS})
+        scalars["image"] = ""
     content = update_frontmatter(content, dedupe(persist, exclude=ent["filename"]), scalars)
+    if ent["type"] == "npc":
+        details = {k: v for k, v in (ent.get("details") or {}).items() if v}
+        if details:
+            content = set_fm_scalars(content, details)
+        content = refresh_infobox(content, ent["filename"], image_index() if images is None else images)
 
     writer.write(path, content)
     return "created" if created else "updated"
@@ -929,7 +1190,7 @@ HTML_TEMPLATE = r"""
     <div class="row">
         <div class="col" style="flex: 2;">
             <label>Log Title</label>
-            <input type="text" id="log_title" value="{{ next_log_title }}">
+            <input type="text" id="log_title" value="{{ next_log_title }}" data-server="{{ next_log_title }}" autocomplete="off">
         </div>
         <div class="col">
             <label>Real Session Date</label>
@@ -937,7 +1198,7 @@ HTML_TEMPLATE = r"""
         </div>
         <div class="col">
             <label>In-Game Date</label>
-            <input type="date" id="ingame_date" value="{{ last_ingame_date }}">
+            <input type="date" id="ingame_date" value="{{ last_ingame_date }}" autocomplete="off">
         </div>
     </div>
 
@@ -1009,6 +1270,12 @@ HTML_TEMPLATE = r"""
         </div>
 
         <div class="tag-group">
+            <h4>NPC Details</h4>
+            <p class="legend">Saved as properties on each NPC note and shown in its info box. Values already in your vault are filled in; leave a box blank to keep what's there.</p>
+            <div id="rel-details"></div>
+        </div>
+
+        <div class="tag-group">
             <h4>Relationships Between NPCs</h4>
             <p class="legend">Written to the Relationships section of both NPCs' notes.</p>
             <div id="rel-relationships"></div>
@@ -1066,11 +1333,12 @@ HTML_TEMPLATE = r"""
             <div id="s_roster"></div>
             <button class="btn-small" id="s_add_pc">+ Add a character</button>
 
-            <label>Dataview dashboard &amp; tidy-up</label>
+            <label>Dataview dashboard, NPC pages &amp; tidy-up</label>
             <p class="legend">These use your saved settings, so press Save first if you just changed the vault.</p>
             <div class="row">
                 <button class="btn-small" id="s_dashboard" style="padding:8px 14px;">Create dashboard note</button>
                 <button class="btn-small" id="s_tidy" style="padding:8px 14px;">Convert old log dates for Dataview</button>
+                <button class="btn-small" id="s_refresh_npcs" style="padding:8px 14px;" title="Picks up new pictures and properties you edited in Obsidian">Refresh NPC pages</button>
             </div>
 
             <div id="s_msg"></div>
@@ -1091,7 +1359,8 @@ HTML_TEMPLATE = r"""
             npcs: [], locations: [], clues: [],
             existing: { npcs: [], locations: [], clues: [] },
             npc_locations: [], clue_sources: [], aliases: [],
-            summaries: {}, relationships: [], open_questions: []
+            summaries: {}, relationships: [], open_questions: [],
+            npc_details: {}, npc_fields: [{ key: "occupation", label: "Occupation" }, { key: "nationality", label: "Nationality" }]
         });
         let staged = emptyStaged();
         let busy = false;
@@ -1217,6 +1486,7 @@ HTML_TEMPLATE = r"""
             staged.aliases = staged.aliases.filter(r => r.name !== removed);
             staged.relationships = staged.relationships.filter(r => r.npc !== removed && r.other !== removed);
             delete staged.summaries[removed];
+            delete staged.npc_details[removed];
             renderReview();
         }
 
@@ -1281,6 +1551,20 @@ HTML_TEMPLATE = r"""
             });
             if (!summarised.length) sm.appendChild(el("p", { class: "legend", text: "Add an NPC or location above first." }));
 
+            const dt = $("rel-details");
+            dt.replaceChildren();
+            staged.npcs.forEach(name => {
+                const row = staged.npc_details[name] || (staged.npc_details[name] = {});
+                const inputs = staged.npc_fields.map(f => {
+                    const input = el("input", { type: "text", placeholder: f.label });
+                    input.value = row[f.key] || "";
+                    input.addEventListener("input", () => { row[f.key] = input.value; });
+                    return input;
+                });
+                dt.appendChild(el("div", { class: "rel-row" }, el("span", { class: "sum-name", title: name, text: name }), ...inputs));
+            });
+            if (!staged.npcs.length) dt.appendChild(el("p", { class: "legend", text: "Add an NPC above first." }));
+
             const rl = $("rel-relationships");
             rl.replaceChildren();
             staged.relationships.forEach((row, i) => {
@@ -1332,6 +1616,9 @@ HTML_TEMPLATE = r"""
                 staged.existing = Object.assign({ npcs: [], locations: [], clues: [] }, data.existing || {});
                 staged.summaries = {};
                 (data.summaries || []).forEach(r => { staged.summaries[r.name] = r.summary; });
+                staged.npc_details = {};
+                (data.npc_details || []).forEach(r => { staged.npc_details[r.name] = Object.assign({}, r); });
+                if (data.npc_fields) staged.npc_fields = data.npc_fields;
                 if (data.ingame_date) $("ingame_date").value = data.ingame_date;
                 renderReview();
                 $("review-panel").style.display = "block";
@@ -1377,7 +1664,12 @@ HTML_TEMPLATE = r"""
                     .filter(n => (staged.summaries[n] || "").trim())
                     .map(n => ({ name: n, summary: staged.summaries[n].trim() })),
                 relationships: staged.relationships.filter(r => r.npc && r.other && r.npc !== r.other),
-                open_questions: staged.open_questions.map(q => q.trim()).filter(q => q)
+                open_questions: staged.open_questions.map(q => q.trim()).filter(q => q),
+                npc_details: staged.npcs.map(n => {
+                    const row = { name: n };
+                    staged.npc_fields.forEach(f => { row[f.key] = ((staged.npc_details[n] || {})[f.key] || "").trim(); });
+                    return row;
+                })
             };
 
             try {
@@ -1643,6 +1935,16 @@ HTML_TEMPLATE = r"""
             }
         }
 
+        async function refreshNpcs() {
+            try {
+                const res = await fetch("/api/refresh-npcs", { method: "POST", headers: JSON_HEADERS, body: "{}" });
+                const data = await res.json();
+                setMsg(data.message, res.ok ? "success" : "error");
+            } catch (err) {
+                setMsg("Failed: " + err.message, "error");
+            }
+        }
+
         async function tidyDates() {
             try {
                 const res = await fetch("/api/tidy-log-dates", { method: "POST", headers: JSON_HEADERS, body: "{}" });
@@ -1663,8 +1965,15 @@ HTML_TEMPLATE = r"""
         $("s_add_pc").addEventListener("click", () => { rosterRows.push({ character: "", player: "" }); renderRoster(); });
         $("s_dashboard").addEventListener("click", () => makeDashboard(false));
         $("s_tidy").addEventListener("click", tidyDates);
+        $("s_refresh_npcs").addEventListener("click", refreshNpcs);
 
         loadDraft();
+        // A bare "Log NN - " left over from an earlier save, or restored by the browser on reload,
+        // can be out of date (e.g. after switching vaults). Trust the number the server just worked out.
+        (function syncLogNumber() {
+            const t = $("log_title"), server = t.dataset.server;
+            if (server && /^\s*Log\s*\d+\s*-?\s*$/i.test(t.value) && t.value.trim() !== server.trim()) t.value = server;
+        })();
         try {
             const flash = sessionStorage.getItem("coc_flash");
             if (flash) { sessionStorage.removeItem("coc_flash"); setStatus(flash, "success"); }
@@ -1747,7 +2056,7 @@ SORT file.name ASC
 
 ## NPC Directory
 ```dataview
-TABLE WITHOUT ID file.link AS NPC, aliases AS "Also known as", created_from AS "First seen", length(file.inlinks) AS Mentions
+TABLE WITHOUT ID file.link AS NPC, occupation AS Occupation, nationality AS Nationality, aliases AS "Also known as", created_from AS "First seen", length(file.inlinks) AS Mentions
 FROM "{f['npcs']}"
 SORT file.name ASC
 ```
@@ -1837,6 +2146,15 @@ def analyze():
         warnings.append("These notes are long; the model may miss things near the end. Double-check the lists.")
 
     pc_keys = pc_name_keys()
+    # The prompt now carries background from earlier sessions; don't let the model lift names out of it.
+    dropped = []
+    for field, etype in (("npcs", "npc"), ("locations", "location"), ("clues", "clue")):
+        kept = [n for n in extracted[field] if appears_in_notes(n, etype, raw_notes)]
+        dropped += [n for n in extracted[field] if n not in kept]
+        extracted[field] = kept
+    if dropped:
+        warnings.append("Left out (not in this session's notes): " + ", ".join(dedupe(dropped)) +
+                        ". Add any back by hand if they belong.")
     npc_candidates = [n for n in extracted["npcs"] if norm(n) not in pc_keys]
     npcs, ex_npcs = canonicalize(drop_partial_names(npc_candidates), "npc")
     locations, ex_locs = canonicalize(extracted["locations"], "location")
@@ -1891,6 +2209,25 @@ def analyze():
 
     open_questions = dedupe([one_line(q) for q in extracted.get("open_questions", [])])[:8]
 
+    # NPC profile fields: what the vault already has wins; the model only fills the gaps.
+    suggested = {}
+    for r in extracted.get("npc_details", []):
+        name = match_staged(resolve(r["name"]), npcs)
+        if name and name not in suggested:
+            suggested[name] = r
+    npc_details = []
+    for name in npcs:
+        try:
+            with open(os.path.join(NPCS_DIR, name + ".md"), encoding="utf-8") as f:
+                fm, _ = split_frontmatter(f.read().replace("\r\n", "\n"))
+        except OSError:
+            fm = None
+        row = {"name": name}
+        for key, _ in NPC_FIELDS:
+            row[key] = get_fm_scalar(fm or "", key) or suggested.get(name, {}).get(key, "")
+        if any(row[key] for key, _ in NPC_FIELDS):
+            npc_details.append(row)
+
     return jsonify({
         "npcs": sorted(npcs, key=str.lower),
         "locations": sorted(locations, key=str.lower),
@@ -1902,6 +2239,8 @@ def analyze():
         "summaries": summaries,
         "relationships": relationships,
         "open_questions": open_questions,
+        "npc_details": npc_details,
+        "npc_fields": [{"key": k, "label": l} for k, l in NPC_FIELDS],
         "ingame_date": parse_ingame_date(raw_notes),
         "warnings": warnings,
     })
@@ -1965,7 +2304,7 @@ def _save(data: dict):
             explicit, auto = read_aliases_from_disk(folder, filename), auto_aliases(name, etype)
         ents[key] = {"type": etype, "name": name, "filename": filename, "explicit": list(explicit),
                      "auto": list(auto), "assoc": [], "source": "",
-                     "summary": "", "relations": []}
+                     "summary": "", "relations": [], "details": {}}
         return ents[key]
 
     for etype, field in (("pc", "pcs"), ("npc", "npcs"), ("location", "locations"), ("clue", "clues")):
@@ -2014,6 +2353,11 @@ def _save(data: dict):
 
     open_questions = dedupe([one_line(q) for q in data.get("open_questions", []) if isinstance(q, str)])
 
+    for row in data.get("npc_details", []):
+        ent = find_ent(str(row.get("name", "")), "npc")
+        if ent:
+            ent["details"] = {key: one_line(row.get(key))[:80] for key, _ in NPC_FIELDS}
+
     for row in data.get("aliases", []):
         ent = find_ent(str(row.get("name", "")), "npc", "location", "clue", "pc")
         alias = re.sub(r"\s+", " ", str(row.get("alias", ""))).strip()
@@ -2026,8 +2370,9 @@ def _save(data: dict):
 
     # ---- Stage every write ------------------------------------------------------
     created = updated = 0
+    images = image_index()
     for ent in ents.values():
-        if upsert_entity(writer, ent, log_title) == "created":
+        if upsert_entity(writer, ent, log_title, images) == "created":
             created += 1
         else:
             updated += 1
@@ -2169,6 +2514,30 @@ def make_dashboard():
     writer.write(path, dashboard_content())
     writer.commit()
     return jsonify({"status": "ok", "message": "Created '00 Dashboard.md' in your vault. Install and enable the Dataview plugin in Obsidian, then open it."})
+
+
+def refresh_npc_pages() -> int:
+    """Rebuild every NPC info box (picks up new pictures and hand-edited properties)."""
+    writer, changed, images = VaultWriter(), 0, image_index()
+    for note in list_notes(NPCS_DIR):
+        path = os.path.join(NPCS_DIR, note + ".md")
+        content = writer.read(path)
+        new = refresh_infobox(content, note, images)
+        if new != content:
+            writer.write(path, new)
+            changed += 1
+    writer.commit()
+    return changed
+
+
+@app.route("/api/refresh-npcs", methods=["POST"])
+@json_errors
+def refresh_npcs_route():
+    if not vault_ok():
+        return jsonify({"status": "error", "message": f"Vault folder not found: {VAULT_PATH}"}), 500
+    n = refresh_npc_pages()
+    msg = f"Updated the info box on {n} NPC page(s)." if n else "All NPC pages are already up to date."
+    return jsonify({"status": "ok", "message": msg})
 
 
 @app.route("/api/tidy-log-dates", methods=["POST"])
