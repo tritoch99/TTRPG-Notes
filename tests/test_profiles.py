@@ -220,11 +220,76 @@ class TestProfilesOnSave(VaultTestCase):
         self.assertIn("Never blinks.", note)
         self.assertEqual(note.count("[!infobox]"), 1)
 
-    def test_pcs_and_places_get_no_info_box(self):
+    def test_places_get_no_info_box(self):
         self.save(log_title="Log 01 - A", raw_notes="Barton at the Hotel Mari.", pcs=["Barton Pimberly"],
                   npcs=[], locations=["Hotel Mari"], clues=[], npc_locations=[], clue_sources=[], aliases=[])
-        self.assertNotIn("[!infobox]", self.read(self.note_path("pc", "Barton Pimberly")))
         self.assertNotIn("[!infobox]", self.read(self.note_path("location", "Hotel Mari")))
+
+
+class TestPCPages(VaultTestCase):
+    def save_session(self, title, notes, pcs, summaries=()):
+        status, body = self.save(log_title=title, raw_notes=notes, pcs=list(pcs), npcs=[], locations=[],
+                                 clues=[], npc_locations=[], clue_sources=[], aliases=[],
+                                 summaries=list(summaries))
+        self.assertEqual(status, 200, body)
+
+    def test_match_pc(self):
+        self.assertEqual(webapp.match_pc("Barton Pimberly"), "Barton Pimberly")
+        self.assertEqual(webapp.match_pc("barton"), "Barton Pimberly")
+        self.assertEqual(webapp.match_pc("Pimberly"), "Barton Pimberly")
+        self.assertEqual(webapp.match_pc("Jon"), "Abraham Chambers")
+        self.assertEqual(webapp.match_pc("Augustus Larkin"), "")
+        self.assertEqual(webapp.match_pc(""), "")
+
+    def test_mentioned_pcs_and_prompt_hint(self):
+        notes = "Jon picked the lock while Barton Pimberly and later Barton again kept watch."
+        self.assertEqual(webapp.mentioned_pcs(notes), [("Abraham Chambers", "Jon"), ("Barton Pimberly", "Barton Pimberly")])
+        prompt = webapp.build_prompt(notes, [])
+        self.assertIn('INVESTIGATORS NAMED IN THESE NOTES', prompt)
+        self.assertIn('- Abraham Chambers (written as "Jon")', prompt)
+        self.assertNotIn("INVESTIGATORS NAMED", webapp.build_prompt("We all went home.", []))
+
+    def test_pc_note_has_info_box_with_player(self):
+        self.save_session("Log 01 - A", "Barton looked on.", ["Barton Pimberly"])
+        note = self.read(self.note_path("pc", "Barton Pimberly"))
+        fm, body = webapp.split_frontmatter(note)
+        self.assertIn('player: "Charlie"', fm)
+        self.assertIn('occupation: ""', fm)
+        self.assertIn('image: ""', fm)
+        self.assertTrue(body.startswith("# Barton Pimberly\n\n> [!infobox] Barton Pimberly\n"))
+        self.assertIn("> | **Player** | Charlie |", body)
+        self.assertIn("> | **Occupation** | *Unknown* |", body)
+        self.assertIn("> | **First session** | [[Log 01 - A]] |", body)
+
+    def test_pc_action_goes_to_their_log_history(self):
+        self.save_session("Log 01 - A", "Barton recognised the artifacts.", ["Barton Pimberly", "Cole Todd"],
+                          [{"name": "Barton Pimberly", "summary": "Recognised the artifacts' different origins."}])
+        self.save_session("Log 02 - B", "Barton fell ill.", ["Barton Pimberly"],
+                          [{"name": "Barton Pimberly", "summary": "Fell ill with fever."}])
+        barton = self.read(self.note_path("pc", "Barton Pimberly"))
+        self.assertIn("## Log History\n- [[Log 01 - A]]: Recognised the artifacts' different origins.\n"
+                      "- [[Log 02 - B]]: Fell ill with fever.\n", barton)
+        self.assertIn("## Log History\n- [[Log 01 - A]]\n", self.read(self.note_path("pc", "Cole Todd")))
+
+    def test_pc_picture_and_refresh(self):
+        self.save_session("Log 01 - A", "Cole waited.", ["Cole Todd"])
+        open(os.path.join(self.vault, "Max.png"), "wb").close()  # named after the player: an alias
+        body = self.client.post("/api/refresh-npcs", json={}).get_json()
+        self.assertIn("1 NPC/PC page", body["message"])
+        self.assertIn("> ![[Max.png|250]]", self.read(self.note_path("pc", "Cole Todd")))
+
+    def test_analyze_maps_pc_actions_to_full_names(self):
+        extracted = {"npcs": ["Augustus Larkin"], "locations": [], "clues": [], "npc_locations": [],
+                     "clue_sources": [], "aliases": [], "summaries": [],
+                     "pc_actions": [{"name": "Barton", "summary": "Recognised the artifacts."},
+                                    {"name": "Jon", "summary": "Picked the lock."},
+                                    {"name": "Augustus Larkin", "summary": "Not a PC."},
+                                    {"name": "Nobody", "summary": "Unknown."}]}
+        with mock.patch.object(webapp, "model_installed", return_value=True), \
+             mock.patch.object(webapp, "extract_with_ollama", return_value=extracted):
+            body = self.client.post("/analyze", json={"raw_notes": "Barton and Jon met Augustus Larkin."}).get_json()
+        self.assertEqual(body["summaries"], [{"name": "Barton Pimberly", "summary": "Recognised the artifacts."},
+                                             {"name": "Abraham Chambers", "summary": "Picked the lock."}])
 
 
 class TestRefreshAndAnalyze(VaultTestCase):
@@ -237,7 +302,7 @@ class TestRefreshAndAnalyze(VaultTestCase):
 
         body = self.client.post("/api/refresh-npcs", json={}).get_json()
         self.assertEqual(body["status"], "ok")
-        self.assertIn("1 NPC page", body["message"])
+        self.assertIn("1 NPC/PC page", body["message"])
         note = self.read(path)
         self.assertIn("> ![[Luis Mendoza.png|250]]", note)
         self.assertIn("> | **Occupation** | Valet |", note)

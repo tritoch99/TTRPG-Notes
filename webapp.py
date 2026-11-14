@@ -562,6 +562,31 @@ def pc_name_keys() -> set:
     return keys
 
 
+def match_pc(name: str) -> str:
+    """Full PC name for a character name, first/last name, saved alias or player name; '' if none."""
+    key = norm(name)
+    if not key:
+        return ""
+    for pc in all_pc_names():
+        if key == norm(pc) or key in {norm(a) for a in pc_aliases(pc)}:
+            return pc
+    return ""
+
+
+def mentioned_pcs(raw_notes: str) -> list:
+    """[(pc, the word the notes used)] for investigators named in the notes, in order of first mention."""
+    hits = []
+    for pc in all_pc_names():
+        best = None
+        for n in [pc] + pc_aliases(pc):
+            m = re.search(rf"(?<!\w){re.escape(n)}(?!\w)", raw_notes, re.I)
+            if m and (best is None or m.start() < best[0]):
+                best = (m.start(), m.group(0))
+        if best:
+            hits.append((best[0], pc, best[1]))
+    return [(pc, used) for _, pc, used in sorted(hits)]
+
+
 def get_next_log_info():
     """Next log number comes from the highest 'Log NN' file; the previous in-game date
     comes from that same log (not from whichever file was edited most recently)."""
@@ -703,7 +728,8 @@ JSON_SHAPE = """{
   "summaries": [{"name": "NPC or location", "summary": "One short sentence: what they did or what happened there"}],
   "relationships": [{"npc": "Name", "other": "Another NPC's name", "description": "Short sentence naming both"}],
   "open_questions": ["Unanswered question the investigators have"],
-  "npc_details": [{"name": "NPC", "occupation": "Job or role, or empty", "nationality": "Nationality, or empty"}]
+  "npc_details": [{"name": "NPC", "occupation": "Job or role, or empty", "nationality": "Nationality, or empty"}],
+  "pc_actions": [{"pc": "Player character's full name", "summary": "What that investigator did this session"}]
 }"""
 
 
@@ -785,6 +811,11 @@ def build_prompt(raw_notes: str, explicit_clues: list) -> str:
         f"- {pc} (also written as: {', '.join(pc_aliases(pc)) or 'n/a'})" for pc in all_pc_names()
     )
     background, mentioned = story_so_far(raw_notes)
+    named = mentioned_pcs(raw_notes)
+    named_block = (
+        "INVESTIGATORS NAMED IN THESE NOTES (give each one a pc_actions entry if the notes say what they did):\n"
+        + "\n".join(f'- {pc} (written as "{used}")' for pc, used in named) + "\n\n" if named else ""
+    )
 
     def known_names(etype, folder):
         # Names this session mentions first, so a big campaign never pushes them past the cap.
@@ -809,7 +840,7 @@ PLAYER CHARACTERS (never list these characters, or the real people playing them,
 ALREADY IN THE CAMPAIGN VAULT (when the notes refer to one of these, reuse the exact spelling below):
 {known}
 
-{background_block}CLUES THE PLAYER ALREADY FLAGGED: {explicit_clues}
+{background_block}{named_block}CLUES THE PLAYER ALREADY FLAGGED: {explicit_clues}
 
 SESSION NOTES:
 \"\"\"{raw_notes}\"\"\"
@@ -831,6 +862,11 @@ Rules:
 - open_questions: up to 6 mysteries or unanswered questions raised this session, written as questions
   (e.g. "Why won't the locals go near Luis?"). Each must be about something specific in the notes, and no two
   may ask about the same thing. No generic questions such as "What dangers lie ahead?".
+- pc_actions: for each player character the notes single out by name (character name, first or last name,
+  or the player's name), one short past-tense sentence (under 25 words) on what they personally did or
+  experienced, e.g. "Recognised that the artifacts came from different periods and cultures." Use the full
+  character name from the PLAYER CHARACTERS list. When one sentence names two investigators, give each of
+  them their own entry describing their own part. Skip things the whole group ("we") did.
 - npc_details: for each NPC you listed, their occupation or role (e.g. "expedition leader", "batman",
   "cult investigator and author") and nationality, only if this session's notes state or clearly imply it.
   Leave a field as an empty string when unknown. Never guess a nationality from a name.
@@ -868,6 +904,8 @@ def extract_with_ollama(raw_notes: str, explicit_clues: list) -> dict:
                 "relationships": relation_list(data.get("relationships")),
                 "open_questions": str_list(data.get("open_questions")),
                 "npc_details": detail_list(data.get("npc_details")),
+                "pc_actions": [{"name": r["pc"], "summary": r["summary"]}
+                               for r in pair_list(data.get("pc_actions"), "pc", "summary")],
             }
         except ValueError:
             payload["options"]["temperature"] = 0.4  # nudge the retry
@@ -1028,7 +1066,12 @@ def table_cell(text: str) -> str:
     return text.replace("|", "\\|") if text else "*Unknown*"
 
 
-def build_infobox(name: str, fm: str, image: str) -> list:
+PC_FIELDS = (("player", "Player"),) + NPC_FIELDS
+PROFILE_FIELDS = {"npc": NPC_FIELDS, "pc": PC_FIELDS}
+FIRST_LABEL = {"npc": "First seen", "pc": "First session"}
+
+
+def build_infobox(name: str, fm: str, image: str, kind: str = "npc") -> list:
     box = [f"> [!infobox] {name}"]
     if image.startswith(("http://", "https://")):
         box.append(f"> ![|250]({image})")
@@ -1037,20 +1080,20 @@ def build_infobox(name: str, fm: str, image: str) -> list:
     else:
         box.append(f'> *No picture yet: save one as "{sanitize_filename(name)}.jpg" (or .png) anywhere in the vault.*')
     box += [">", f"> | **Name** | {table_cell(name)} |", "> | --- | --- |"]
-    for key, label in NPC_FIELDS:
+    for key, label in PROFILE_FIELDS[kind]:
         box.append(f"> | **{label}** | {table_cell(get_fm_scalar(fm, key))} |")
     first = get_fm_scalar(fm, "created_from")
     if first:
-        box.append(f"> | **First seen** | {table_cell(first)} |")
+        box.append(f"> | **{FIRST_LABEL[kind]}** | {table_cell(first)} |")
     return box
 
 
-def refresh_infobox(content: str, name: str, images: dict) -> str:
-    """Rebuild the NPC info box from the note's properties; fill the `image` property from a picture
-    named after the NPC (or one of their aliases) when it is still empty."""
+def refresh_infobox(content: str, name: str, images: dict, kind: str = "npc") -> str:
+    """Rebuild the NPC/PC info box from the note's properties; fill the `image` property from a picture
+    named after the character (or one of their aliases) when it is still empty."""
     fm, body = split_frontmatter(content)
     fm = fm or ""
-    for key in [k for k, _ in NPC_FIELDS] + ["image"]:  # empty fields to fill in Obsidian's Properties panel
+    for key in [k for k, _ in PROFILE_FIELDS[kind]] + ["image"]:  # empty fields to fill in Obsidian's Properties panel
         if not re.search(rf"^{key}\s*:", fm, re.M):
             fm = set_fm_scalar(fm, key, "")
     image = npc_image(fm, [name] + get_aliases(fm), images, body)
@@ -1067,7 +1110,7 @@ def refresh_infobox(content: str, name: str, images: dict) -> str:
             end += 1
         del lines[start:end]
     heading = next((i for i, l in enumerate(lines) if l.startswith("# ")), None)
-    box = build_infobox(name, fm, image)
+    box = build_infobox(name, fm, image, kind)
     if heading is None:
         lines[0:0] = box + [""]
     else:
@@ -1106,15 +1149,16 @@ def upsert_entity(writer: VaultWriter, ent: dict, log_title: str, images: dict =
     if ent["filename"] != ent["name"]:
         persist.append(ent["name"])
     scalars = {"player": ROSTER[ent["name"]]} if ent["type"] == "pc" and ent["name"] in ROSTER else {}
-    if ent["type"] == "npc":
-        scalars.update({key: "" for key, _ in NPC_FIELDS})
+    if ent["type"] in PROFILE_FIELDS:
+        scalars.update({key: "" for key, _ in PROFILE_FIELDS[ent["type"]] if key not in scalars})
         scalars["image"] = ""
     content = update_frontmatter(content, dedupe(persist, exclude=ent["filename"]), scalars)
-    if ent["type"] == "npc":
+    if ent["type"] in PROFILE_FIELDS:
         details = {k: v for k, v in (ent.get("details") or {}).items() if v}
         if details:
             content = set_fm_scalars(content, details)
-        content = refresh_infobox(content, ent["filename"], image_index() if images is None else images)
+        content = refresh_infobox(content, ent["filename"], image_index() if images is None else images,
+                                  ent["type"])
 
     writer.write(path, content)
     return "created" if created else "updated"
@@ -1265,7 +1309,7 @@ HTML_TEMPLATE = r"""
 
         <div class="tag-group">
             <h4>What Happened This Session</h4>
-            <p class="legend">One line per NPC and location, saved beside this session in that note's Log History. Leave a line blank to skip it.</p>
+            <p class="legend">One line per active investigator, NPC and location, saved beside this session in that note's Log History. Leave a line blank to skip it.</p>
             <div id="rel-summaries"></div>
         </div>
 
@@ -1333,12 +1377,12 @@ HTML_TEMPLATE = r"""
             <div id="s_roster"></div>
             <button class="btn-small" id="s_add_pc">+ Add a character</button>
 
-            <label>Dataview dashboard, NPC pages &amp; tidy-up</label>
+            <label>Dataview dashboard, NPC &amp; PC pages, tidy-up</label>
             <p class="legend">These use your saved settings, so press Save first if you just changed the vault.</p>
             <div class="row">
                 <button class="btn-small" id="s_dashboard" style="padding:8px 14px;">Create dashboard note</button>
                 <button class="btn-small" id="s_tidy" style="padding:8px 14px;">Convert old log dates for Dataview</button>
-                <button class="btn-small" id="s_refresh_npcs" style="padding:8px 14px;" title="Picks up new pictures and properties you edited in Obsidian">Refresh NPC pages</button>
+                <button class="btn-small" id="s_refresh_npcs" style="padding:8px 14px;" title="Picks up new pictures and properties you edited in Obsidian">Refresh NPC &amp; PC pages</button>
             </div>
 
             <div id="s_msg"></div>
@@ -1405,7 +1449,11 @@ HTML_TEMPLATE = r"""
 
         // ---------- party pills ----------
         function wirePill(pill) {
-            pill.addEventListener("click", () => { pill.classList.toggle("active"); saveDraft(); });
+            pill.addEventListener("click", () => {
+                pill.classList.toggle("active");
+                saveDraft();
+                if ($("review-panel").style.display === "block") renderRelations();  // PC lines follow the party
+            });
         }
 
         function addPC() {
@@ -1540,9 +1588,11 @@ HTML_TEMPLATE = r"""
 
             const sm = $("rel-summaries");
             sm.replaceChildren();
-            const summarised = staged.npcs.map(n => [n, "NPC"]).concat(staged.locations.map(n => [n, "Location"]));
+            const summarised = getActivePCs().map(n => [n, "PC"])
+                .concat(staged.npcs.map(n => [n, "NPC"]), staged.locations.map(n => [n, "Location"]));
             summarised.forEach(([name, kind]) => {
-                const input = el("input", { type: "text", placeholder: "e.g. Met us at the airport and seemed anxious." });
+                const input = el("input", { type: "text", placeholder: kind === "PC"
+                    ? "e.g. Picked the lock on the warehouse door." : "e.g. Met us at the airport and seemed anxious." });
                 input.value = staged.summaries[name] || "";
                 input.addEventListener("input", () => { staged.summaries[name] = input.value; });
                 const label = el("span", { class: "sum-name", title: name, text: name + " " });
@@ -1660,7 +1710,7 @@ HTML_TEMPLATE = r"""
                 npc_locations: staged.npc_locations,
                 clue_sources: staged.clue_sources,
                 aliases: staged.aliases.filter(a => a.alias && a.alias.trim()),
-                summaries: staged.npcs.concat(staged.locations)
+                summaries: getActivePCs().concat(staged.npcs, staged.locations)
                     .filter(n => (staged.summaries[n] || "").trim())
                     .map(n => ({ name: n, summary: staged.summaries[n].trim() })),
                 relationships: staged.relationships.filter(r => r.npc && r.other && r.npc !== r.other),
@@ -2049,7 +2099,7 @@ GROUP BY file.link
 
 ## Investigators
 ```dataview
-TABLE WITHOUT ID file.link AS Investigator, player AS Player
+TABLE WITHOUT ID file.link AS Investigator, player AS Player, occupation AS Occupation
 FROM "{f['pcs']}"
 SORT file.name ASC
 ```
@@ -2199,6 +2249,10 @@ def analyze():
         text = one_line(r["summary"])
         if name and text and all(x["name"] != name for x in summaries):
             summaries.append({"name": name, "summary": text})
+    for r in extracted.get("pc_actions", []):
+        name, text = match_pc(r["name"]), one_line(r["summary"])
+        if name and text and all(x["name"] != name for x in summaries):
+            summaries.append({"name": name, "summary": text})
 
     relationships, seen_pairs = [], set()
     for r in extracted.get("relationships", []):
@@ -2337,7 +2391,7 @@ def _save(data: dict):
             clue["source"] = wikilink(src["filename"], src["name"]) if src else raw_source
 
     for row in data.get("summaries", []):
-        ent = find_ent(str(row.get("name", "")), "npc", "location")
+        ent = find_ent(str(row.get("name", "")), "pc", "npc", "location")
         if ent:
             ent["summary"] = one_line(row.get("summary"))
 
@@ -2517,15 +2571,16 @@ def make_dashboard():
 
 
 def refresh_npc_pages() -> int:
-    """Rebuild every NPC info box (picks up new pictures and hand-edited properties)."""
+    """Rebuild every NPC and PC info box (picks up new pictures and hand-edited properties)."""
     writer, changed, images = VaultWriter(), 0, image_index()
-    for note in list_notes(NPCS_DIR):
-        path = os.path.join(NPCS_DIR, note + ".md")
-        content = writer.read(path)
-        new = refresh_infobox(content, note, images)
-        if new != content:
-            writer.write(path, new)
-            changed += 1
+    for kind, folder in (("npc", NPCS_DIR), ("pc", PCS_DIR)):
+        for note in list_notes(folder):
+            path = os.path.join(folder, note + ".md")
+            content = writer.read(path)
+            new = refresh_infobox(content, note, images, kind)
+            if new != content:
+                writer.write(path, new)
+                changed += 1
     writer.commit()
     return changed
 
@@ -2536,7 +2591,7 @@ def refresh_npcs_route():
     if not vault_ok():
         return jsonify({"status": "error", "message": f"Vault folder not found: {VAULT_PATH}"}), 500
     n = refresh_npc_pages()
-    msg = f"Updated the info box on {n} NPC page(s)." if n else "All NPC pages are already up to date."
+    msg = f"Updated the info box on {n} NPC/PC page(s)." if n else "All NPC and PC pages are already up to date."
     return jsonify({"status": "ok", "message": msg})
 
 
